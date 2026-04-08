@@ -1,0 +1,9 @@
+{
+  "name": "dekkau-monday-api",
+  "version": "1.0.0",
+  "description": "Vercel API proxy dla monday.com – Dekkau Dashboard",
+  "private": true,
+  "engines": {
+    "node": "20.x"
+  }
+}
