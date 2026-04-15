@@ -1,16 +1,21 @@
 // api/orders.js — Vercel Serverless Function
-// Pobiera dane z monday.com i zwraca czysty JSON do frontendu
-// Token jest bezpieczny — tylko po stronie serwera, nigdy nie trafia do przeglądarki
 
-const BOARD_ID = 9806895585;
+const BOARD_ID  = 9806895585;
 const EKIPA_COL = 'color_mm29yzn4';
 
-const GQL = `{
+// Zapytanie 1 — tylko definicje kolumn (lekkie)
+const GQL_COLUMNS = `{
   boards(ids: [${BOARD_ID}]) {
     columns {
       id
       settings_str
     }
+  }
+}`;
+
+// Zapytanie 2 — tylko items z wartościami kolumn
+const GQL_ITEMS = `{
+  boards(ids: [${BOARD_ID}]) {
     items_page(limit: 500) {
       items {
         id
@@ -39,11 +44,26 @@ const GQL = `{
   }
 }`;
 
+async function queryMonday(token, query) {
+  const res = await fetch('https://api.monday.com/v2', {
+    method: 'POST',
+    headers: {
+      'Content-Type':  'application/json',
+      'Authorization': token,
+      'API-Version':   '2024-01',
+    },
+    body: JSON.stringify({ query }),
+  });
+  if (!res.ok) throw new Error(`monday.com HTTP ${res.status}`);
+  const data = await res.json();
+  if (data.errors) throw new Error('GraphQL: ' + data.errors.map(e => e.message).join(', '));
+  return data;
+}
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
   if (req.method === 'OPTIONS') return res.status(200).end();
 
   const token = process.env.MONDAY_TOKEN;
@@ -52,38 +72,28 @@ export default async function handler(req, res) {
   }
 
   try {
-    const mondayRes = await fetch('https://api.monday.com/v2', {
-      method: 'POST',
-      headers: {
-        'Content-Type':  'application/json',
-        'Authorization': token,
-        'API-Version':   '2024-01',
-      },
-      body: JSON.stringify({ query: GQL }),
-    });
+    // Oba zapytania równolegle — szybciej i oba mieszczą się w complexity
+    const [colData, itemData] = await Promise.all([
+      queryMonday(token, GQL_COLUMNS),
+      queryMonday(token, GQL_ITEMS),
+    ]);
 
-    if (!mondayRes.ok) throw new Error(`monday.com HTTP ${mondayRes.status}`);
+    // ── Parsuj etykiety i kolory kolumny Ekipa ─────────────────────────
+    let ekipaLabels = {};
+    const columns   = colData?.data?.boards?.[0]?.columns || [];
+    const ekipaCol  = columns.find(c => c.id === EKIPA_COL);
 
-    const data = await mondayRes.json();
-    if (data.errors) throw new Error('GraphQL: ' + data.errors.map(e => e.message).join(', '));
-
-    const board = data?.data?.boards?.[0];
-    if (!board) throw new Error('Brak boards w odpowiedzi monday.com');
-
-    // ── Wyciągnij etykiety i kolory kolumny Ekipa dynamicznie ──────────
-    // monday zwraca settings_str jako JSON string z kluczem "labels" i "labels_colors"
-    let ekipaLabels = {}; // { index -> { label, color } }
-    const ekipaCol = (board.columns || []).find(c => c.id === EKIPA_COL);
     if (ekipaCol?.settings_str) {
       try {
         const settings = JSON.parse(ekipaCol.settings_str);
-        const labels = settings.labels || {};        // { "0": "Jacek", "1": "Adam", ... }
-        const colors = settings.labels_colors || {}; // { "0": { color: "#fdab3d", ... }, ... }
+        const labels   = settings.labels        || {};
+        const colors   = settings.labels_colors || {};
 
         Object.entries(labels).forEach(([idx, label]) => {
+          if (!label) return;
           ekipaLabels[label] = {
             label,
-            color: colors[idx]?.color || '#7a8099',
+            color:  colors[idx]?.color  || '#7a8099',
             border: colors[idx]?.border || colors[idx]?.color || '#7a8099',
           };
         });
@@ -92,18 +102,14 @@ export default async function handler(req, res) {
       }
     }
 
-    // ── Zamień items na czysty obiekt ──────────────────────────────────
-    const items = board.items_page.items.map(item => {
+    // ── Parsuj items ───────────────────────────────────────────────────
+    const rawItems = itemData?.data?.boards?.[0]?.items_page?.items;
+    if (!rawItems) throw new Error('Brak items w odpowiedzi monday.com');
+
+    const items = rawItems.map(item => {
       const cv = {};
       (item.column_values || []).forEach(c => {
         cv[c.id] = c.text || null;
-        // Dla kolumny Ekipa zapisz też surową wartość (index) żeby móc mapować kolor
-        if (c.id === EKIPA_COL && c.value) {
-          try {
-            const v = JSON.parse(c.value);
-            cv[`${c.id}_index`] = v.index ?? null;
-          } catch {}
-        }
       });
       return { id: item.id, name: item.name, url: item.url, cv };
     });
@@ -111,7 +117,7 @@ export default async function handler(req, res) {
     res.setHeader('Cache-Control', 's-maxage=20, stale-while-revalidate=10');
     return res.status(200).json({
       items,
-      ekipaLabels, // { "Jacek": { label, color, border }, "Adam": { ... }, ... }
+      ekipaLabels,
       fetchedAt: new Date().toISOString(),
     });
 
